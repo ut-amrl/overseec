@@ -155,8 +155,9 @@ class OVerSeeC(nn.Module):
             return logit_patch.to("cpu"), rgb_patch_torch, (y, x)
 
         # Prepare patch positions
-        y_positions = list(range(0, H - h + 1, stride)) + ([H - h] if (H - h) % stride != 0 else [])
-        x_positions = list(range(0, W - w + 1, stride)) + ([W - w] if (W - w) % stride != 0 else [])
+        last_y, last_x = max(0, H - h), max(0, W - w)
+        y_positions = list(range(0, last_y, stride)) + [last_y]
+        x_positions = list(range(0, last_x, stride)) + [last_x]
 
         with ThreadPoolExecutor(max_workers=num_threads) as executor:
             results = list(tqdm(executor.map(lambda pos: crop_patch(*pos),
@@ -445,6 +446,7 @@ class OVerSeeC(nn.Module):
 
         return sigmoid_semseg_logits, semseg_logits_map, high_res_image
 
+    @torch.no_grad()
     def run_mask_refiner(self, sigmoid_semseg_logits, high_res_image):
         H_img, W_img, _ = high_res_image.shape
         print("\n\n")
@@ -469,23 +471,13 @@ class OVerSeeC(nn.Module):
                                      *self.config.sat_2_cmap_config.mask_refiner_tile_size))
         
 
-        def process_batch(i, batch_input_dict):
+        # Run one encoder batch at a time and copy its output straight to CPU.
+        for i, batch_input_dict in enumerate(tqdm(dataloader, desc="Mask refiner")):
             image_batch = batch_input_dict["image"].to(self.config.mask_refiner_config.device)
             logit_batch = batch_input_dict["logits"].to(self.config.mask_refiner_config.device)
-
-            mask_refiner_logits_tile = self.mask_refiner.get_refined_masks(image_batch, logit_batch, i)
-            return i, mask_refiner_logits_tile
-
-        futures = []
-        # results = [None] * len(dataloader)
-
-        with ThreadPoolExecutor(max_workers=2) as executor:
-            for i, batch_input_dict in enumerate(tqdm(dataloader, desc="Mask refiner")):
-                futures.append(executor.submit(process_batch, i, batch_input_dict))
-
-            for future in tqdm(futures, desc="Collecting results"):
-                i, mask_refiner_logits_tile = future.result()
-                mask_refiner_logits_tiled[i * batch_size : (i + 1) * batch_size] = mask_refiner_logits_tile
+            mask_refiner_logits_tiled[i * batch_size : (i + 1) * batch_size] = (
+                self.mask_refiner.get_refined_masks(image_batch, logit_batch, i).cpu()
+            )
 
         for c in range(self.config.semseg_config.num_classes):
             class_logits = mask_refiner_logits_tiled[:, c]

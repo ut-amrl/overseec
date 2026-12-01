@@ -546,6 +546,27 @@
             <div class="flex flex-1 overflow-hidden gap-6 min-h-0">
                 <!-- Sidebar: Saved Goals -->
                 <div class="w-72 flex flex-col border-r border-gray-200 pr-4 shrink-0">
+                    <form id="planner-pixel-form" class="space-y-2 border-b border-gray-200 pb-3 mb-3">
+                        <h3 class="font-bold text-lg text-gray-800">Pixel coordinates</h3>
+                        <p id="planner-pixel-help" class="text-xs text-gray-600">X is the column and Y is the row, starting at 0.</p>
+                        <div class="grid grid-cols-2 gap-2">
+                            <label class="text-sm">Start X
+                                <input id="planner-start-x" type="number" min="0" step="1" required class="w-full border rounded p-1">
+                            </label>
+                            <label class="text-sm">Start Y
+                                <input id="planner-start-y" type="number" min="0" step="1" required class="w-full border rounded p-1">
+                            </label>
+                            <label class="text-sm">Goal X
+                                <input id="planner-goal-x" type="number" min="0" step="1" required class="w-full border rounded p-1">
+                            </label>
+                            <label class="text-sm">Goal Y
+                                <input id="planner-goal-y" type="number" min="0" step="1" required class="w-full border rounded p-1">
+                            </label>
+                        </div>
+                        <button type="submit" class="w-full border border-indigo-600 text-indigo-700 font-semibold py-1.5 rounded hover:bg-indigo-50 disabled:opacity-50">
+                            Use pixel coordinates
+                        </button>
+                    </form>
                     <div class="flex justify-between items-center mb-2">
                         <h3 class="font-bold text-lg text-gray-800">Saved Goals</h3>
                     </div>
@@ -605,14 +626,56 @@
                 </div>
                 <div class="space-y-5">
                     <div>
+                        <label for="segmentation-model" class="block text-sm font-medium text-gray-700">Segmentation pipeline</label>
+                        <select id="segmentation-model" class="mt-1 block w-full p-2 border border-gray-300 rounded-md">
+                            <option value="sam3">SAM 3</option>
+                            <option value="clipseg">CLIPSeg + SAMRefiner</option>
+                        </select>
+                    </div>
+                    <div data-segmentation-model="sam3">
                         <label for="sam3-confidence-threshold" class="block text-sm font-medium text-gray-700">SAM 3 detection confidence</label>
                         <input type="number" id="sam3-confidence-threshold" value="0.5" step="0.01" min="0.01" max="0.99" required
                             class="mt-1 block w-full p-2 border border-gray-300 rounded-md">
                     </div>
-                    <div>
+                    <div data-segmentation-model="sam3">
                         <label for="sam3-tile-batch-size" class="block text-sm font-medium text-gray-700">SAM 3 tiles per GPU batch</label>
                         <input type="number" id="sam3-tile-batch-size" value="1" step="1" min="1" required
                             class="mt-1 block w-full p-2 border border-gray-300 rounded-md">
+                    </div>
+                    <div data-segmentation-model="clipseg" class="hidden space-y-3">
+                        <div class="grid grid-cols-2 gap-2">
+                            <label class="block text-sm">Areal CLIPSeg threshold
+                                <input type="number" id="areal-threshold" value="0.8" min="0" max="1" step="any" required
+                                    class="p-1 border border-gray-300 rounded w-full">
+                            </label>
+                            <label class="block text-sm">Linear CLIPSeg threshold
+                                <input type="number" id="linear-threshold" value="0.4" min="0" max="1" step="any" required
+                                    class="p-1 border border-gray-300 rounded w-full">
+                            </label>
+                        </div>
+                        <div class="grid grid-cols-2 gap-2">
+                            <label class="block text-sm">SAM 1 model
+                                <select id="sam-model" class="mt-1 block w-full p-2 border border-gray-300 rounded-md">
+                                    <option value="vit_h">ViT-H</option>
+                                    <option value="vit_b">ViT-B</option>
+                                </select>
+                            </label>
+                            <label class="block text-sm">SAM 1 device
+                                <select id="sam-device" class="mt-1 block w-full p-2 border border-gray-300 rounded-md">
+                                    <option value="cuda:0">cuda:0</option>
+                                </select>
+                            </label>
+                        </div>
+                        <div class="grid grid-cols-2 gap-2">
+                            <label class="block text-sm">Refiner tile size
+                                <input type="number" id="refiner-tile-size" value="512" step="1" min="1" required
+                                    class="mt-1 block w-full p-2 border border-gray-300 rounded-md">
+                            </label>
+                            <label class="block text-sm">Refiner stride
+                                <input type="number" id="refiner-stride" value="256" step="1" min="1" required
+                                    class="mt-1 block w-full p-2 border border-gray-300 rounded-md">
+                            </label>
+                        </div>
                     </div>
                     <div class="grid grid-cols-2 gap-2">
                         <label class="block text-sm">Areal costmap cutoff
@@ -630,8 +693,8 @@
                                 class="mt-1 block w-full p-2 border border-gray-300 rounded-md shadow-sm">
                                 <option>loading...</option>
                             </select></div>
-                        <div><label for="semseg-device"
-                                class="block text-sm font-medium text-gray-700">SAM 3</label><select id="semseg-device"
+                        <div><label for="semseg-device" id="semseg-device-label"
+                                class="block text-sm font-medium text-gray-700">SAM 3 device</label><select id="semseg-device"
                                 class="mt-1 block w-full p-2 border border-gray-300 rounded-md shadow-sm">
                                 <option>loading...</option>
                             </select></div>
@@ -644,7 +707,7 @@
                                 Stride</label><input type="number" id="semseg-stride" value="256"
                                 class="mt-1 block w-full p-2 border border-gray-300 rounded-md"></div>
                     </div>
-                    <div><label class="block text-sm font-medium text-gray-700">SemSeg Combine Method</label>
+                    <div data-segmentation-model="sam3"><label class="block text-sm font-medium text-gray-700">SemSeg Combine Method</label>
                         <div id="semseg-combine-method" class="mt-1 flex rounded-md shadow-sm toggle-btn-group"><button
                                 type="button" data-value="max"
                                 class="active w-full py-2 px-4 border border-gray-300 rounded-l-md">Max</button><button
@@ -710,7 +773,7 @@
 	                        </div>
 	                    </div>
                     <div id="results-area" class="flex-grow hidden">
-                        <h2 class="text-2xl font-bold mb-4 border-b pb-3">Generated Masks</h2>
+                        <h2 id="generated-masks-heading" class="text-2xl font-bold mb-4 border-b pb-3">Generated Masks</h2>
                         <div id="results-masks-container" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
                         </div>
                     </div>

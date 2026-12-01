@@ -62,6 +62,21 @@ You can set up the project using either Conda for a local installation or Docker
 
 ## Usage
 
+### Comparing segmentation pipelines
+
+In the web app, use **Segmentation pipeline** to select **SAM 3** or
+**CLIPSeg + SAMRefiner**, then click **OV Mask Generation**. The server runs
+the selected pipeline in a worker for that request. Use **Save** after each
+run to keep its masks and settings for comparison. Each new run for the
+same image replaces that image's temporary results.
+
+To use both options from one server, install the SAM 3 package used by this
+branch and the original pipeline dependencies (including FastGeodis and
+Transformers) in the same environment. Point `OVERSEEC_SAM3_CHECKPOINT` to
+`sam3.pt`. SAM 1 weights default to the repository's `checkpoints/`
+directory. Set `OVERSEEC_SAM1_CHECKPOINT_DIR` to reuse weights from a
+different checkout.
+
 ### Interactive
 The `start_overseec.sh` script automates the setup process by launching the VLLM server and the frontend application in a `tmux` session.
 

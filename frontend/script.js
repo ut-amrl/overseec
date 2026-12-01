@@ -31,16 +31,24 @@ document.addEventListener('DOMContentLoaded', () => {
         cancelPipelineBtn = document.getElementById('cancel-pipeline-btn');
 
     const paramInputs = {
+        segmentation_model: document.getElementById('segmentation-model'),
         sam3_confidence_threshold: document.getElementById('sam3-confidence-threshold'),
         sam3_tile_batch_size: document.getElementById('sam3-tile-batch-size'),
         refiner_areal_threshold: document.getElementById('refiner-areal-threshold'),
         refiner_linear_threshold: document.getElementById('refiner-linear-threshold'),
+        areal_threshold: document.getElementById('areal-threshold'),
+        linear_threshold: document.getElementById('linear-threshold'),
+        sam_model: document.getElementById('sam-model'),
+        sam_device: document.getElementById('sam-device'),
+        refiner_tile_size: document.getElementById('refiner-tile-size'),
+        refiner_stride: document.getElementById('refiner-stride'),
         cmap_device: document.getElementById('cmap-device'),
         semseg_device: document.getElementById('semseg-device'),
         semseg_tile_size: document.getElementById('semseg-tile-size'),
         semseg_stride: document.getElementById('semseg-stride'),
         semseg_combine_method: document.getElementById('semseg-combine-method'),
     };
+    const segmentationLabels = { sam3: 'SAM 3', clipseg: 'CLIPSeg + SAMRefiner' };
 
     const gpuModal = document.getElementById('gpu-modal'),
         showGpuModalBtn = document.getElementById('show-gpu-modal-btn'),
@@ -165,6 +173,10 @@ document.addEventListener('DOMContentLoaded', () => {
     let browserMode = 'masks';  // 'tiff' or 'masks'
     let searchDebounceTimer = null;
     let selectedTiffName = null;  // Currently selected TIFF file/folder name
+    let selectedTiffInfo = null;
+    const plannerPixelForm = document.getElementById('planner-pixel-form');
+    const plannerPixelInputs = ['start-x', 'start-y', 'goal-x', 'goal-y']
+        .map(field => document.getElementById(`planner-${field}`));
     const assetVersions = new Map();
     const pixelEditorState = {
         imageType: null,
@@ -354,7 +366,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function updateDeviceDropdowns(gpuCount) {
-        const dropdowns = [paramInputs.cmap_device, paramInputs.semseg_device];
+        const dropdowns = [paramInputs.cmap_device, paramInputs.semseg_device, paramInputs.sam_device];
         dropdowns.forEach(dd => {
             const currentVal = dd.value;
             dd.innerHTML = '';
@@ -363,6 +375,16 @@ document.addEventListener('DOMContentLoaded', () => {
                 dd.value = currentVal;
             }
         });
+    }
+
+    function updateSegmentationControls() {
+        const model = paramInputs.segmentation_model.value;
+        document.querySelectorAll('[data-segmentation-model]').forEach(group => {
+            group.classList.toggle('hidden', group.dataset.segmentationModel !== model);
+        });
+        document.getElementById('semseg-device-label').textContent =
+            model === 'sam3' ? 'SAM 3 device' : 'CLIPSeg device';
+        renderClasses();
     }
 
     function renderClasses() {
@@ -376,6 +398,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 classItem.dataset.index = index;
 
                 const hexColor = rgbToHex(classObj.color);
+                const customThreshold = Number(classObj.threshold ?? paramInputs.areal_threshold.value);
+                const showThreshold = paramInputs.segmentation_model.value === 'clipseg' && classObj.type === 'Custom';
 
                 classItem.innerHTML = `
                     <div class="grid grid-cols-[auto,1fr,auto] items-center gap-3">
@@ -389,6 +413,9 @@ document.addEventListener('DOMContentLoaded', () => {
                             <option value="Linear" ${classObj.type === 'Linear' ? 'selected' : ''}>Linear</option>
                             <option value="Custom" ${classObj.type === 'Custom' ? 'selected' : ''}>Custom</option>
                         </select>
+                        <input type="number" min="0" max="1" step="any" required
+                            aria-label="Custom CLIPSeg threshold" value="${customThreshold}"
+                            class="class-threshold-input w-full p-1.5 border border-gray-300 rounded-md text-sm ${showThreshold ? '' : 'hidden'}">
                     </div>
                 `;
                 classListContainer.appendChild(classItem);
@@ -401,13 +428,17 @@ document.addEventListener('DOMContentLoaded', () => {
         const hasTiff = !!selectedTiffName;
         const hasClasses = currentClasses.length > 0;
         const hasResults = !!currentResultData;
+        const running = !loader.classList.contains('hidden');
 
-        runPipelineBtn.disabled = !(hasTiff && hasClasses);
-        generateCostmapBtn.disabled = !hasResults;
+        runPipelineBtn.disabled = running || !(hasTiff && hasClasses);
+        generateCostmapBtn.disabled = running || !hasResults;
     }
 
     function displayResults(data) {
         currentResultData = data;
+        const modelLabel = segmentationLabels[data.segmentation_model];
+        document.getElementById('generated-masks-heading').textContent =
+            modelLabel ? `Generated Masks · ${modelLabel}` : 'Generated Masks';
         currentTiffFolder = data.tiff_folder || null;
         resultsArea.classList.remove('hidden');
         resultsPlaceholder.classList.add('hidden');
@@ -505,12 +536,16 @@ document.addEventListener('DOMContentLoaded', () => {
 
         classObj.color = hexToRgb(colorInput.value);
         classObj.type = typeSelect.value;
-
+        const thresholdInput = classItem.querySelector('.class-threshold-input');
+        thresholdInput.classList.toggle('hidden',
+            paramInputs.segmentation_model.value !== 'clipseg' || classObj.type !== 'Custom');
+        classObj.threshold = thresholdInput.value;
 
     }
 
     function setSelectedTiff(name) {
         selectedTiffName = name;
+        selectedTiffInfo = null;
         if (name) {
             selectedTiffNameEl.textContent = name;
             selectedTiffNameEl.classList.remove('text-gray-500', 'italic');
@@ -527,13 +562,16 @@ document.addEventListener('DOMContentLoaded', () => {
             fetch(`${API_BASE_URL}/api/generate-preview`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ filename: name }) })
                 .then(r => r.json())
                 .then(data => {
+                    if (selectedTiffName !== name) return;
                     if (data.preview_url) {
+                        selectedTiffInfo = data;
                         tiffPreviewContainer.innerHTML = `<img src="${API_BASE_URL}${data.preview_url}" alt="Preview of ${name}" class="max-w-full max-h-[400px] rounded-lg shadow-md">`;
                     } else {
                         tiffPreviewContainer.innerHTML = `<p class="text-red-500">Error: ${data.error || 'Failed to generate preview.'}</p>`;
                     }
                 })
                 .catch(err => {
+                    if (selectedTiffName !== name) return;
                     tiffPreviewContainer.innerHTML = `<p class="text-red-500">Error: ${err.message}</p>`;
                 });
         } else {
@@ -559,12 +597,21 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     async function handleRunPipeline() {
-        if (!paramInputs.sam3_tile_batch_size.reportValidity()
-            || !paramInputs.sam3_confidence_threshold.reportValidity()) return;
+        const model = paramInputs.segmentation_model.value;
+        const modelInputs = document.querySelectorAll(`[data-segmentation-model="${model}"] input`);
+        for (const input of modelInputs) {
+            if (!input.reportValidity()) return;
+        }
+        if (model === 'clipseg') {
+            for (const input of classListContainer.querySelectorAll('.class-threshold-input:not(.hidden)')) {
+                if (!input.reportValidity()) return;
+            }
+        }
         const config = collectFinalConfig();
         if (!config.tiff_file || config.classes.length === 0) return alert("Select a TIFF file and ensure classes are present.");
 
         loader.classList.remove('hidden');
+        paramInputs.segmentation_model.disabled = true;
         resultsPlaceholder.classList.add('hidden');
         resultsArea.classList.add('hidden');
         costmapDisplayArea.classList.add('hidden');
@@ -595,6 +642,7 @@ document.addEventListener('DOMContentLoaded', () => {
         pipelinePollInterval = null;
         currentTaskId = null;
         loader.classList.add('hidden');
+        paramInputs.segmentation_model.disabled = false;
         updateRunButtonState();
     }
 
@@ -1663,15 +1711,65 @@ document.addEventListener('DOMContentLoaded', () => {
             path: null,
             originalDimensions: null // Also clear original dimensions
         };
+        clearPlannerPath();
+        lastKnownCoords = null;
+        plannerCoords.textContent = 'Mouse: (-, -)';
+        updatePixelFields();
+        redrawAllPlannerElements();
+        updatePlannerUI();
+    }
+
+    function clearPlannerPath() {
+        plannerState.path = null;
+        plannerState.originalDimensions = null;
         if (downloadPlanBtn) downloadPlanBtn.disabled = true;
         const optsBtn = document.getElementById('download-plan-options-btn');
         if (optsBtn) optsBtn.disabled = true;
         setDownloadDropdownOpen(false);
-        lastKnownCoords = null;
-        plannerCoords.textContent = 'Mouse: (-, -)';
+    }
+
+    function scalePlannerPoint(point, from, to) {
+        return {
+            x: point.x * (to.width / from.width),
+            y: point.y * (to.height / from.height),
+        };
+    }
+
+    function updatePixelFields() {
+        const dimensions = selectedTiffInfo?.original_dimensions;
+        const basis = plannerState.displayDimensions;
+        const fields = [plannerState.startPoint, plannerState.endPoint].flatMap(point => {
+            if (!point || !basis || !dimensions) return ['', ''];
+            const pixel = scalePlannerPoint(point, basis, dimensions);
+            return [Math.floor(pixel.x), Math.floor(pixel.y)];
+        });
+        plannerPixelInputs.forEach((input, i) => {
+            input.disabled = !dimensions;
+            input.value = fields[i];
+            if (dimensions) input.max = (i % 2 === 0 ? dimensions.width : dimensions.height) - 1;
+        });
+        plannerPixelForm.querySelector('button').disabled = !dimensions;
+        document.getElementById('planner-pixel-help').textContent = dimensions
+            ? `X is column (0–${dimensions.width - 1}), Y is row (0–${dimensions.height - 1}).`
+            : 'Load a TIFF preview to enter pixel coordinates.';
+    }
+
+    plannerPixelForm.addEventListener('submit', event => {
+        event.preventDefault();
+        const dimensions = selectedTiffInfo?.original_dimensions;
+        if (!dimensions || !plannerPixelForm.reportValidity()) return;
+        const [startX, startY, goalX, goalY] = plannerPixelInputs.map(input => input.valueAsNumber);
+        plannerState.startPoint = {x: startX, y: startY};
+        plannerState.endPoint = {x: goalX, y: goalY};
+        // The planning API scales from this grid to the original TIFF. Passing
+        // the TIFF dimensions makes the scale exactly 1 for typed coordinates.
+        plannerState.displayDimensions = dimensions;
+        plannerState.selectingStart = false;
+        plannerState.selectingEnd = false;
+        clearPlannerPath();
         redrawAllPlannerElements();
         updatePlannerUI();
-    }
+    });
 
     function updatePlannerUI() {
         const buttons = [selectStartBtn, selectEndBtn];
@@ -1701,7 +1799,7 @@ document.addEventListener('DOMContentLoaded', () => {
         plannerModal.classList.remove('hidden');
         plannerModal.classList.add('flex');
 
-        const tiffName = currentTiffFolder || selectedTiffName;
+        const tiffName = selectedTiffInfo?.tiff_folder || selectedTiffName;
         plannerImgBg.onerror = () => {
             plannerImgBg.onerror = null;
             plannerImgBg.src = rgbPreviewImg.src;
@@ -1733,15 +1831,9 @@ document.addEventListener('DOMContentLoaded', () => {
             localStorage.setItem('downloadZipName', downloadZipNameInput.value);
         }
 
-        if (plannerImgBg.complete) {
-            resetPlannerState();
-            setupPlannerCanvas();
-        } else {
-            plannerImgBg.onload = () => {
-                resetPlannerState();
-                setupPlannerCanvas();
-            };
-        }
+        resetPlannerState();
+        if (plannerImgBg.complete) setupPlannerCanvas();
+        else plannerImgBg.onload = setupPlannerCanvas;
 
         if (plannerResizeObserver) plannerResizeObserver.disconnect();
         plannerResizeObserver = new ResizeObserver(setupPlannerCanvas);
@@ -1770,7 +1862,10 @@ document.addEventListener('DOMContentLoaded', () => {
         const x = e.clientX - rect.left;
         const y = e.clientY - rect.top;
 
-        const point = { x, y };
+        const canvasDimensions = { width: plannerCanvas.width, height: plannerCanvas.height };
+        const basis = plannerState.displayDimensions || selectedTiffInfo?.original_dimensions || canvasDimensions;
+        const point = scalePlannerPoint({ x, y }, {width: rect.width, height: rect.height}, basis);
+        plannerState.displayDimensions = basis;
 
         if (plannerState.selectingStart) {
             plannerState.startPoint = point;
@@ -1781,8 +1876,8 @@ document.addEventListener('DOMContentLoaded', () => {
             plannerState.selectingEnd = false;
         }
 
-        plannerState.displayDimensions = { width: plannerCanvas.width, height: plannerCanvas.height };
-
+        clearPlannerPath();
+        updatePixelFields();
         redrawAllPlannerElements();
         updatePlannerUI();
     }
@@ -1791,8 +1886,9 @@ document.addEventListener('DOMContentLoaded', () => {
         const ctx = plannerCanvas.getContext('2d');
 
         if (plannerState.startPoint) {
+            const start = scalePlannerPoint(plannerState.startPoint, plannerState.displayDimensions, plannerCanvas);
             ctx.beginPath();
-            ctx.arc(plannerState.startPoint.x, plannerState.startPoint.y, 5, 0, 2 * Math.PI);
+            ctx.arc(start.x, start.y, 5, 0, 2 * Math.PI);
             ctx.fillStyle = '#22c55e';
             ctx.fill();
             ctx.strokeStyle = '#ffffff';
@@ -1801,8 +1897,9 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         if (plannerState.endPoint) {
+            const end = scalePlannerPoint(plannerState.endPoint, plannerState.displayDimensions, plannerCanvas);
             ctx.beginPath();
-            ctx.arc(plannerState.endPoint.x, plannerState.endPoint.y, 5, 0, 2 * Math.PI);
+            ctx.arc(end.x, end.y, 5, 0, 2 * Math.PI);
             ctx.fillStyle = '#ef4444';
             ctx.fill();
             ctx.strokeStyle = '#ffffff';
@@ -1822,6 +1919,10 @@ document.addEventListener('DOMContentLoaded', () => {
             plannerState.displayDimensions = { width: plannerCanvas.width, height: plannerCanvas.height };
         }
 
+        const activeState = plannerState;
+        const { startPoint, endPoint, displayDimensions } = activeState;
+        const endpointsAreCurrent = () => activeState === plannerState
+            && startPoint === plannerState.startPoint && endPoint === plannerState.endPoint;
         planPathBtn.disabled = true;
         plannerStatus.textContent = 'Planning...';
 
@@ -1832,12 +1933,13 @@ document.addEventListener('DOMContentLoaded', () => {
                 body: JSON.stringify({
                     costmap_url: currentCostmapUrl,
                     tiff_filename: selectedTiffName || '',
-                    start_point: plannerState.startPoint,
-                    goal_point: plannerState.endPoint,
-                    display_dimensions: plannerState.displayDimensions
+                    start_point: startPoint,
+                    goal_point: endPoint,
+                    display_dimensions: displayDimensions
                 })
             });
             const data = await response.json();
+            if (!endpointsAreCurrent()) return;
             if (!response.ok) throw new Error(data.error || "Planning failed.");
 
             plannerState.path = data.path;
@@ -1851,10 +1953,12 @@ document.addEventListener('DOMContentLoaded', () => {
             plannerStatus.textContent = `Path found with length: ${data.path.length}`;
 
         } catch (error) {
-            alert(`Planning Error: ${error.message}`);
+            if (endpointsAreCurrent()) alert(`Planning Error: ${error.message}`);
         } finally {
-            planPathBtn.disabled = false;
-            plannerStatus.textContent = plannerState.path ? `Path found: ${plannerState.path.length} steps` : 'Planning failed.';
+            if (endpointsAreCurrent()) {
+                planPathBtn.disabled = false;
+                plannerStatus.textContent = plannerState.path ? `Path found: ${plannerState.path.length} steps` : 'Planning failed.';
+            }
         }
     }
 
@@ -2545,7 +2649,7 @@ document.addEventListener('DOMContentLoaded', () => {
             return;
         }
 
-        const suffix = prompt('Enter a suffix for this save (optional):');
+        const suffix = prompt('Enter a suffix for this save (optional):', currentResultData?.segmentation_model || '');
         if (suffix === null) return;  // User cancelled
 
         saveMasksBtn.disabled = true;
@@ -2576,7 +2680,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // --- Initial Setup & Event Listeners ---
     fetchTiffFiles();
     fetchDefaultConfig();
-    updateGpuStatus();
+    const gpuStatusReady = updateGpuStatus();
 
     runPipelineBtn.addEventListener('click', handleRunPipeline);
     cancelPipelineBtn.addEventListener('click', handleCancelPipeline);
@@ -2663,6 +2767,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 input.value = params[key];
             }
         }
+        updateSegmentationControls();
     }
 
     function collectParams() {
@@ -2715,7 +2820,8 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     // Load saved parameters on startup
-    loadParamsFromServer();
+    paramInputs.segmentation_model.addEventListener('change', updateSegmentationControls);
+    gpuStatusReady.then(loadParamsFromServer);
 
     showGpuModalBtn.addEventListener('click', showGpuStatus);
     closeGpuModalBtn.addEventListener('click', hideGpuStatus);
@@ -3006,13 +3112,10 @@ document.addEventListener('DOMContentLoaded', () => {
                         if (goal.start && goal.end) {
                             plannerState.startPoint = goal.start;
                             plannerState.endPoint = goal.end;
-                            plannerState.displayDimensions = { width: plannerCanvas.width, height: plannerCanvas.height };
-                            plannerState.path = null;
-                            plannerState.originalDimensions = null;
-                            if (downloadPlanBtn) downloadPlanBtn.disabled = true;
-                            const optsBtn = document.getElementById('download-plan-options-btn');
-                            if (optsBtn) optsBtn.disabled = true;
-                            setDownloadDropdownOpen(false);
+                            plannerState.displayDimensions = goal.display_dimensions ||
+                                { width: plannerCanvas.width, height: plannerCanvas.height };
+                            clearPlannerPath();
+                            updatePixelFields();
                             // Reset selection modes and update UI
                             plannerState.selectingStart = false;
                             plannerState.selectingEnd = false;
@@ -3078,7 +3181,7 @@ document.addEventListener('DOMContentLoaded', () => {
             return;
         }
 
-        const tiffName = currentTiffFolder || selectedTiffName;
+        const tiffName = selectedTiffInfo?.tiff_folder || selectedTiffName;
         if (!tiffName) {
             alert("No TIFF selected.");
             return;
@@ -3091,7 +3194,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 body: JSON.stringify({
                     tiff_name: tiffName,
                     start: plannerState.startPoint,
-                    end: plannerState.endPoint
+                    end: plannerState.endPoint,
+                    display_dimensions: plannerState.displayDimensions
                 })
             });
             const data = await response.json();

@@ -177,6 +177,67 @@ def _ensure_tiff_in_results(tiff_filename):
             print(f"WARNING: Source TIFF not found at {src_path}")
     return folder_name
 
+SEGMENTATION_MODELS = {"sam3": "SAM 3", "clipseg": "CLIPSeg + SAMRefiner"}
+
+
+def build_pipeline_config(classes_data, params):
+    params = {**DEFAULT_PARAMS, **params}
+    model = params["segmentation_model"]
+    classes = {
+        item["name"]: tuple(map(int, re.findall(r"\d+", item.get("color", "rgb(0,0,0)"))))
+        for item in classes_data
+    }
+    tile = int(params["semseg_tile_size"])
+    stride = int(params["semseg_stride"])
+    if not 1 <= stride <= tile:
+        raise ValueError("Segmentation stride must be positive and no larger than its tile size.")
+    shared = dict(model_name=model, classes=classes, cmap_device=params["cmap_device"],
+                  semseg_device=params["semseg_device"], semseg_tile_size=(tile, tile),
+                  semseg_stride=stride)
+
+    if model == "sam3":
+        return AllConfig(
+            **shared,
+            model_ckpt=os.environ.get("OVERSEEC_SAM3_CHECKPOINT"),
+            sam3_tile_batch_size=int(params["sam3_tile_batch_size"]),
+            sam3_confidence_threshold=float(params["sam3_confidence_threshold"]),
+            semseg_tile_combine_method=params["semseg_combine_method"],
+        )
+
+    refiner_tile = int(params["refiner_tile_size"])
+    refiner_stride = int(params["refiner_stride"])
+    if not 1 <= refiner_stride <= refiner_tile:
+        raise ValueError("Refiner stride must be positive and no larger than its tile size.")
+    thresholds = {}
+    for item in classes_data:
+        kind = item.get("type")
+        if kind == "Linear":
+            value = params["linear_threshold"]
+        elif kind == "Areal":
+            value = params["areal_threshold"]
+        else:
+            value = item.get("threshold", params["areal_threshold"])
+        threshold = float(value)
+        if not 0 <= threshold <= 1:
+            raise ValueError("CLIPSeg thresholds must be between 0 and 1.")
+        thresholds[item["name"]] = threshold
+
+    config = AllConfig(
+        **shared, mask_refiner_name="samrefiner", classes_semseg_knobs=thresholds,
+        sam_model=params["sam_model"], sam_device=params["sam_device"],
+        mask_refiner_tile_size=(refiner_tile, refiner_tile), mask_refiner_stride=refiner_stride,
+        mask_refiner_tile_combine_method="mean",
+    )
+    checkpoint_dir = os.environ.get("OVERSEEC_SAM1_CHECKPOINT_DIR")
+    if checkpoint_dir:
+        config.mask_refiner_config.ckpt_path = os.path.join(
+            checkpoint_dir, config.mask_refiner_config.ckpt_fname
+        )
+    if not os.path.isfile(config.mask_refiner_config.ckpt_path):
+        raise FileNotFoundError(f"SAM 1 checkpoint not found: {config.mask_refiner_config.ckpt_path}")
+    return config
+
+
 def pipeline_worker(log_q, task_id, tiff_filename, classes_data, params):
     class QueueLogger:
         def __init__(self, queue): self.queue = queue
@@ -195,27 +256,12 @@ def pipeline_worker(log_q, task_id, tiff_filename, classes_data, params):
         # Always ensure the TIFF is stored in results/<name>/original.tif
         tiff_folder_name = _ensure_tiff_in_results(tiff_filename)
 
-        classes = {}
-        for class_obj in classes_data:
-            color = class_obj.get("color", "rgb(0,0,0)")
-            classes[class_obj["name"]] = tuple(map(int, re.findall(r"\d+", color)))
-
-        tile_size = int(params.get("semseg_tile_size", DEFAULT_PARAMS["semseg_tile_size"]))
-        final_config = AllConfig(
-            model_name="sam3",
-            model_ckpt=os.environ.get("OVERSEEC_SAM3_CHECKPOINT"),
-            classes=classes,
-            sam3_tile_batch_size=int(params.get("sam3_tile_batch_size", DEFAULT_PARAMS["sam3_tile_batch_size"])),
-            sam3_confidence_threshold=float(params.get("sam3_confidence_threshold", DEFAULT_PARAMS["sam3_confidence_threshold"])),
-            semseg_tile_size=(tile_size, tile_size),
-            semseg_stride=int(params.get("semseg_stride", DEFAULT_PARAMS["semseg_stride"])),
-            semseg_tile_combine_method=params.get("semseg_combine_method", DEFAULT_PARAMS["semseg_combine_method"]),
-            semseg_device=params.get("semseg_device", DEFAULT_PARAMS["semseg_device"]),
-        )
-        print(f"Running SAM 3 on {sat_img_path} with up to {final_config.sam3_tile_batch_size} tiles per batch "
-              f"and confidence threshold {final_config.sam3_confidence_threshold}.")
+        final_config = build_pipeline_config(classes_data, params)
+        model_name = final_config.model_name
+        model_label = SEGMENTATION_MODELS[model_name]
+        print(f"Running {model_label} on {sat_img_path}")
         overseec_sat_2_mask = OVerSeeC(config=final_config)
-        scores, _, _, _, _ = overseec_sat_2_mask(sat_img_path)
+        refined_scores, _, _, semantic_scores, _ = overseec_sat_2_mask(sat_img_path)
 
         # Save to mask/temp_latest inside the tiff's results folder
         temp_dir = os.path.join(RESULTS_FOLDER, tiff_folder_name, "mask", "temp_latest")
@@ -231,7 +277,7 @@ def pipeline_worker(log_q, task_id, tiff_filename, classes_data, params):
         url_prefix = f"{tiff_folder_name}/mask/temp_latest"
 
         semantic_masks_urls, refined_masks_urls = {}, {}
-        class_names = list(classes)
+        class_names = list(final_config.classes)
         
         for i, class_name in enumerate(class_names):
             class_name_safe = class_name.replace(" ", "_")
@@ -239,7 +285,7 @@ def pipeline_worker(log_q, task_id, tiff_filename, classes_data, params):
             # --- Save PNG and NPY for Semantic Mask ---
             sem_path = os.path.join(semantic_mask_dir, f"{class_name_safe}.png")
             sem_npy_path = os.path.join(semantic_mask_dir, f"{class_name_safe}.npy")
-            sem_tensor_slice = scores[i]
+            sem_tensor_slice = semantic_scores[i]
             save_tensor_as_image(sem_tensor_slice, sem_path)
             sem_numpy_array = sem_tensor_slice.cpu().numpy() if hasattr(sem_tensor_slice, 'cpu') else np.array(sem_tensor_slice)
             np.save(sem_npy_path, sem_numpy_array)
@@ -248,16 +294,18 @@ def pipeline_worker(log_q, task_id, tiff_filename, classes_data, params):
             # --- Save PNG and NPY for Refined Mask ---
             ref_path = os.path.join(refined_mask_dir, f"{class_name_safe}.png")
             ref_npy_path = os.path.join(refined_mask_dir, f"{class_name_safe}.npy")
-            ref_tensor_slice = scores[i]
+            ref_tensor_slice = refined_scores[i]
             save_tensor_as_image(ref_tensor_slice, ref_path)
             ref_numpy_array = ref_tensor_slice.cpu().numpy() if hasattr(ref_tensor_slice, 'cpu') else np.array(ref_tensor_slice)
             np.save(ref_npy_path, ref_numpy_array)
             refined_masks_urls[class_name] = f"/results/{url_prefix}/refined/{class_name_safe}.png"
 
+        with open(os.path.join(temp_dir, "run.json"), "w") as f:
+            json.dump({"segmentation_model": model_name, "params": params, "classes": classes_data}, f, indent=2)
         print("--- Model processing complete, masks saved to mask/temp_latest. ---")
         results_data = {
-            "message": "SAM 3 completed successfully!",
-            "segmentation_model": "sam3",
+            "message": f"{model_label} completed successfully!",
+            "segmentation_model": model_name,
             "semantic_masks": semantic_masks_urls,
             "refined_masks": refined_masks_urls,
             "tiff_folder": tiff_folder_name
@@ -295,10 +343,17 @@ TEMP_PARAMS_FILE = os.path.join(_basedir, "temp_parameters.json")
 
 # Default parameters
 DEFAULT_PARAMS = {
+    "segmentation_model": "sam3",
     "sam3_confidence_threshold": str(AllConfig.sam3_confidence_threshold) if AllConfig else "0.5",
     "sam3_tile_batch_size": str(AllConfig.sam3_tile_batch_size) if AllConfig else "1",
     "refiner_areal_threshold": "0.6",
     "refiner_linear_threshold": "0.4",
+    "areal_threshold": "0.8",
+    "linear_threshold": "0.4",
+    "sam_model": "vit_h",
+    "sam_device": "cuda:0",
+    "refiner_tile_size": "512",
+    "refiner_stride": "256",
     "cmap_device": "cuda:0",
     "semseg_device": "cuda:0",
     "semseg_tile_size": "512",
@@ -554,11 +609,16 @@ def generate_preview():
         preview_filename = f"{_get_tiff_folder_name(filename)}_{int(time.time())}.png"
         preview_path = os.path.join(PREVIEWS_FOLDER, preview_filename)
         with Image.open(tiff_path) as img:
+            width, height = img.size
             img.thumbnail((800, 800)); img.convert("RGB").save(preview_path, "PNG")
             # Also save a stable preview for this TIFF folder (used for overlays)
             results_preview_path = os.path.join(RESULTS_FOLDER, tiff_folder_name, "preview.png")
             img.convert("RGB").save(results_preview_path, "PNG")
-        return jsonify({"preview_url": f"/previews/{preview_filename}"})
+        return jsonify({
+            "preview_url": f"/previews/{preview_filename}",
+            "tiff_folder": tiff_folder_name,
+            "original_dimensions": {"width": width, "height": height},
+        })
     except Exception as e: return jsonify({"error": f"Failed to generate preview: {e}"}), 500
 
 @app.route("/api/get-tiff-files", methods=["GET"])
@@ -610,9 +670,14 @@ def run_pipeline():
     if not HAS_PIPELINE_DEPS or AllConfig is None or OVerSeeC is None:
         return _feature_unavailable("Model pipeline execution is unavailable in the image editing test environment.")
 
-    data = request.json
+    data = request.get_json(silent=True) or {}
     if not data.get("tiff_file") or not data.get("classes"):
         return jsonify({"error": "Missing TIFF file or classes."}), 400
+    params = data.get("params", {})
+    if not isinstance(params, dict) or params.get("segmentation_model", "sam3") not in ("sam3", "clipseg"):
+        return jsonify({"error": "Select SAM 3 or CLIPSeg + SAMRefiner."}), 400
+    if params.get("segmentation_model") == "clipseg" and params.get("sam_model", "vit_h") not in ("vit_h", "vit_b"):
+        return jsonify({"error": "Select a supported SAM 1 checkpoint."}), 400
     
     task_id = f"pipeline_{int(time.time())}_{random.randint(1000, 9999)}"
     
@@ -621,7 +686,7 @@ def run_pipeline():
         task_id,
         data.get("tiff_file"),
         data.get("classes", []),
-        data.get("params", {})
+        {**DEFAULT_PARAMS, **params}
     )
     
     process = mp_ctx.Process(target=pipeline_worker, args=worker_args)
@@ -729,6 +794,8 @@ def save_goal():
         "end": end,
         "timestamp": time.time()
     }
+    if data.get("display_dimensions"):
+        new_goal["display_dimensions"] = data["display_dimensions"]
     
     goals.append(new_goal)
     
@@ -1387,7 +1454,12 @@ def load_masks_from_path():
                     class_name = os.path.splitext(filename)[0].replace("_", " ")
                     semantic_masks[class_name] = f"/results/{subpath}/semantic/{filename}"
 
-        return jsonify({"refined_masks": mask_urls, "semantic_masks": semantic_masks})
+        result = {"refined_masks": mask_urls, "semantic_masks": semantic_masks}
+        metadata_path = os.path.join(RESULTS_FOLDER, subpath, "run.json")
+        if os.path.isfile(metadata_path):
+            with open(metadata_path) as f:
+                result["segmentation_model"] = json.load(f).get("segmentation_model")
+        return jsonify(result)
 
     except Exception as e:
         return jsonify({"error": str(e)}), 500
