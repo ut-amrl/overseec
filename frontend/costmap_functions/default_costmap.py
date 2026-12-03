@@ -1,5 +1,4 @@
 import numpy as np
-import cv2
 import torch
 
 def mask_and(mask1: torch.Tensor, mask2: torch.Tensor) -> torch.Tensor:
@@ -20,7 +19,7 @@ def convert_masks2torch(mask_dict, device):
             mask_dict[key] = torch.from_numpy(mask_dict[key]).to(device)
     return mask_dict  
 
-def generate_costmap(mask_dict, t_dict={"t_l":0.4, "t_a":0.6}):
+def generate_costmap(mask_dict, t_dict={"t_l": 0.4, "t_a": 0.6}, device="cpu"):
     shape = next(iter(mask_dict.values())).shape
     mask_dict = convert_masks2torch(mask_dict, device)
 
@@ -34,13 +33,6 @@ def generate_costmap(mask_dict, t_dict={"t_l":0.4, "t_a":0.6}):
 
     t_l = t_dict.get("t_l", 0.4)
     t_a = t_dict.get("t_a", 0.6)
-
-    road_logit = torch.from_numpy(road_logit).to(device)
-    trees_logit = torch.from_numpy(trees_logit).to(device)
-    buildings_logit = torch.from_numpy(buildings_logit).to(device)
-    grass_logit = torch.from_numpy(grass_logit).to(device)
-    trail_logit = torch.from_numpy(trail_logit).to(device)
-    water_logit = torch.from_numpy(water_logit).to(device)
 
     road_mask = road_logit > t_l
     trail_mask = trail_logit > t_l
